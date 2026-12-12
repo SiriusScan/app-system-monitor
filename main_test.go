@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -260,5 +262,108 @@ func TestWireObservationDistinguishesNullFromZero(t *testing.T) {
 		if got := string(wire[key]); got != want {
 			t.Errorf("%s = %q, want %q", key, got, want)
 		}
+	}
+}
+
+func TestStoreLogUsesSetValueWithTTLAndDeadline(t *testing.T) {
+	t.Setenv(logsTTLEnvVar, "")
+
+	type logWrite struct {
+		key      string
+		payload  string
+		ttl      int
+		deadline bool
+	}
+	writes := make(chan logWrite, 1)
+	sm := &SystemMonitor{
+		containerName: "fixture",
+		valkeyStore: monitorStoreFixture{write: func(ctx context.Context, key, value string, ttl int) error {
+			deadline, ok := ctx.Deadline()
+			writes <- logWrite{key, value, ttl, ok && time.Until(deadline) <= writeTimeout}
+			return nil
+		}},
+	}
+
+	entry := ContainerLog{
+		ContainerName: "fixture",
+		Timestamp:     time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC),
+		Level:         "INFO",
+		Message:       "System monitor running normally",
+	}
+	if err := sm.storeLog(context.Background(), entry); err != nil {
+		t.Fatalf("storeLog failed: %v", err)
+	}
+
+	w := awaitResult(t, writes)
+	const prefix = "system:logs:fixture:"
+	if !strings.HasPrefix(w.key, prefix) {
+		t.Fatalf("unexpected log key: %q", w.key)
+	}
+	if _, err := strconv.ParseInt(strings.TrimPrefix(w.key, prefix), 10, 64); err != nil {
+		t.Fatalf("log key suffix is not a unix nano timestamp: %q (%v)", w.key, err)
+	}
+	if w.ttl <= 0 || w.ttl != int(logsTTL/time.Second) {
+		t.Fatalf("log TTL = %d, want positive default %d", w.ttl, int(logsTTL/time.Second))
+	}
+	if !w.deadline {
+		t.Fatalf("log write did not enforce writeTimeout deadline")
+	}
+
+	var decoded ContainerLog
+	if err := json.Unmarshal([]byte(w.payload), &decoded); err != nil {
+		t.Fatalf("unmarshal log payload: %v", err)
+	}
+	if decoded.ContainerName != entry.ContainerName || !decoded.Timestamp.Equal(entry.Timestamp) ||
+		decoded.Level != entry.Level || decoded.Message != entry.Message {
+		t.Fatalf("decoded log = %+v, want %+v", decoded, entry)
+	}
+}
+
+func TestStoreLogUsesConfiguredTTLAndSafeDefaultFallback(t *testing.T) {
+	t.Run("env var override", func(t *testing.T) {
+		t.Setenv(logsTTLEnvVar, "3600")
+		var gotTTL int
+		sm := &SystemMonitor{
+			containerName: "fixture",
+			valkeyStore: monitorStoreFixture{write: func(_ context.Context, key, _ string, ttl int) error {
+				if !strings.HasPrefix(key, "system:logs:fixture:") {
+					t.Errorf("unexpected key: %q", key)
+				}
+				gotTTL = ttl
+				return nil
+			}},
+		}
+		if err := sm.storeLog(context.Background(), ContainerLog{ContainerName: "fixture", Level: "INFO", Message: "test"}); err != nil {
+			t.Fatalf("storeLog failed: %v", err)
+		}
+		if gotTTL != 3600 {
+			t.Fatalf("got TTL %d, want 3600", gotTTL)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want time.Duration
+	}{
+		{"unset", "", 24 * time.Hour},
+		{"valid", "7200", 7200 * time.Second},
+		{"whitespace", " 1800 ", 1800 * time.Second},
+		{"zero", "0", 24 * time.Hour},
+		{"negative", "-60", 24 * time.Hour},
+		{"non-numeric", "invalid", 24 * time.Hour},
+		{"overflow", "99999999999999", 24 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveLogsTTL(func(key string) string {
+				if key == logsTTLEnvVar {
+					return tc.raw
+				}
+				return ""
+			})
+			if got != tc.want {
+				t.Fatalf("resolveLogsTTL(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
 	}
 }

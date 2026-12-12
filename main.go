@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"os/signal"
 	"runtime"
@@ -21,6 +22,8 @@ const (
 	observationVersion = 2
 	sampleInterval     = 5 * time.Second
 	metricsTTL         = 60 * time.Second
+	logsTTL            = 24 * time.Hour
+	logsTTLEnvVar      = "SYSTEM_MONITOR_LOGS_TTL_SECONDS"
 	writeTimeout       = 2 * time.Second
 )
 
@@ -71,10 +74,26 @@ type SystemMonitor struct {
 	containerName   string
 	valkeyStore     monitorStore
 	logsChan        chan ContainerLog
+	logsTTL         time.Duration
 	startTime       time.Time
 	lastCPUUsage    int64
 	lastCPUCapacity float64
 	lastCPUTime     time.Time
+}
+
+// resolveLogsTTL returns the configured TTL for system:logs:* keys, falling
+// back to logsTTL when SYSTEM_MONITOR_LOGS_TTL_SECONDS is unset or invalid.
+func resolveLogsTTL(getenv func(string) string) time.Duration {
+	raw := strings.TrimSpace(getenv(logsTTLEnvVar))
+	if raw == "" {
+		return logsTTL
+	}
+	seconds, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || seconds <= 0 || seconds > math.MaxInt32 {
+		log.Printf("Invalid %s=%q; falling back to default %ds", logsTTLEnvVar, raw, int(logsTTL/time.Second))
+		return logsTTL
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 // NewSystemMonitor creates a new system monitor instance
@@ -89,6 +108,7 @@ func NewSystemMonitor(containerName string, startedAt time.Time) (*SystemMonitor
 		containerName: containerName,
 		valkeyStore:   valkeyStore,
 		logsChan:      make(chan ContainerLog, 100),
+		logsTTL:       resolveLogsTTL(os.Getenv),
 		startTime:     startedAt,
 	}, nil
 }
@@ -337,7 +357,7 @@ func (sm *SystemMonitor) storeMetrics(ctx context.Context, metrics SystemMetrics
 	return sm.valkeyStore.SetValueWithTTL(ctx, key, string(data), int(metricsTTL/time.Second))
 }
 
-// storeLog stores log entry in Valkey
+// storeLog stores log entry in Valkey with a TTL so keys expire automatically.
 func (sm *SystemMonitor) storeLog(ctx context.Context, logEntry ContainerLog) error {
 	key := fmt.Sprintf("system:logs:%s:%d", sm.containerName, time.Now().UnixNano())
 
@@ -346,9 +366,18 @@ func (sm *SystemMonitor) storeLog(ctx context.Context, logEntry ContainerLog) er
 		return fmt.Errorf("failed to marshal log: %w", err)
 	}
 
+	ttl := sm.logsTTL
+	if ttl <= 0 {
+		ttl = resolveLogsTTL(os.Getenv)
+	}
+	ttlSeconds := int(ttl / time.Second)
+	if ttlSeconds <= 0 {
+		ttlSeconds = int(logsTTL / time.Second)
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
-	return sm.valkeyStore.SetValue(ctx, key, string(data))
+	return sm.valkeyStore.SetValueWithTTL(ctx, key, string(data), ttlSeconds)
 }
 
 func main() {
